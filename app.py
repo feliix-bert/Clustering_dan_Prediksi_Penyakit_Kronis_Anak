@@ -41,9 +41,10 @@ DISEASE_LABELS = {
     "Anemia_Prevalence_pct": "Anemia (%)",
 }
 CLUSTER_NAMES = {
-    0: "Cluster 0 — Asma & Anemia Tinggi (Jabar, Jateng)",
-    1: "Cluster 1 — Risiko Tinggi Pneumonia (Sumsel)",
-    2: "Cluster 2 — Prevalensi Relatif Terkendali (Jatim)",
+    0: "Cluster 0 — Prevalensi Rendah-Sedang (Jatim, sebagian Sumsel)",
+    1: "Cluster 1 — Anemia Tinggi & Pneumonia Sedang (Bali, sebagian Sumsel)",
+    2: "Cluster 2 — Asma & Anemia Tinggi (Jabar, Jateng)",
+    3: "Cluster 3 — Risiko Tinggi Pneumonia (DKI Jakarta, sebagian Sumsel)",
 }
 
 
@@ -58,44 +59,41 @@ def make_preprocessor():
 
 @st.cache_data
 def load_and_clean_data(csv_path: str):
-    """Membaca dataset dan membersihkan baris kosong total."""
+    """Membaca dataset lengkap dan menghitung kuartil atas (Q3)."""
     df_raw = pd.read_csv(csv_path)
-    n_raw = len(df_raw)
-    n_empty = int(df_raw.isna().all(axis=1).sum())
-
     df_clean = df_raw.dropna(how="all").copy()
     df_clean["Year"] = df_clean["Year"].astype(int)
     for col in DISEASE_COLS:
         df_clean[col] = pd.to_numeric(df_clean[col], errors="raise")
 
     q3 = df_clean[DISEASE_COLS].quantile(0.75).to_dict()
-    return df_clean, n_raw, n_empty, q3
+    return df_clean, len(df_raw), q3
 
 
 @st.cache_resource
 def train_models(df_clean: pd.DataFrame):
     """Melatih dan membandingkan model Unsupervised dan Supervised."""
-    # --- 1. Unsupervised: Hierarchical Clustering vs K-Means ---
+    # --- 1. Unsupervised: K-Means vs Hierarchical Clustering ---
     scaler_unsup = StandardScaler()
     X_unsup_scaled = scaler_unsup.fit_transform(df_clean[DISEASE_COLS])
 
     k_eval = []
     for k in [2, 3, 4, 5]:
-        labels_hc = AgglomerativeClustering(n_clusters=k, linkage="ward").fit_predict(X_unsup_scaled)
         labels_km = KMeans(n_clusters=k, random_state=42, n_init=10).fit_predict(X_unsup_scaled)
+        labels_hc = AgglomerativeClustering(n_clusters=k, linkage="ward").fit_predict(X_unsup_scaled)
         k_eval.append(
             {
                 "k": k,
-                "HC Silhouette": silhouette_score(X_unsup_scaled, labels_hc),
                 "K-Means Silhouette": silhouette_score(X_unsup_scaled, labels_km),
-                "HC Davies-Bouldin": davies_bouldin_score(X_unsup_scaled, labels_hc),
+                "HC Silhouette": silhouette_score(X_unsup_scaled, labels_hc),
                 "K-Means Davies-Bouldin": davies_bouldin_score(X_unsup_scaled, labels_km),
+                "HC Davies-Bouldin": davies_bouldin_score(X_unsup_scaled, labels_hc),
             }
         )
     df_k_eval = pd.DataFrame(k_eval)
 
-    hc_model = AgglomerativeClustering(n_clusters=3, linkage="ward")
-    clusters = hc_model.fit_predict(X_unsup_scaled)
+    km_model = KMeans(n_clusters=4, random_state=42, n_init=10)
+    clusters = km_model.fit_predict(X_unsup_scaled)
 
     df_clustered = df_clean.copy()
     df_clustered["Cluster"] = clusters
@@ -107,14 +105,7 @@ def train_models(df_clean: pd.DataFrame):
     df_clustered["PCA2"] = X_pca[:, 1]
     pca_var = pca.explained_variance_ratio_ * 100
 
-    centroids_df = (
-        pd.DataFrame(X_unsup_scaled, columns=DISEASE_COLS)
-        .assign(Cluster=clusters)
-        .groupby("Cluster")
-        .mean()
-    )
-
-    # --- 2. Supervised: Baseline, DecisionTree vs RandomForest (lag-1: t -> t+1) ---
+    # --- 2. Supervised: DecisionTree vs RandomForest (lag-1: t -> t+1) ---
     df_sorted = df_clean.sort_values(["Province", "Year"]).copy()
     target_cols = [f"Next_{c}" for c in DISEASE_COLS]
     for col, t_col in zip(DISEASE_COLS, target_cols):
@@ -177,17 +168,17 @@ def train_models(df_clean: pd.DataFrame):
     feat_names = list(ohe_names) + DISEASE_COLS
     feat_imp = pd.Series(rf_pipeline.named_steps["model"].feature_importances_, index=feat_names).sort_values(ascending=True)
 
-    # Refit RandomForest pada seluruh 26 pasangan historis untuk proyeksi SPK
+    # Refit RandomForest pada seluruh 48 pasangan historis untuk proyeksi SPK
     rf_final_full = Pipeline(
         steps=[("preprocessor", make_preprocessor()), ("model", RandomForestRegressor(n_estimators=100, max_depth=4, random_state=42))]
     ).fit(df_reg[feature_cols], df_reg[target_cols])
 
     return {
         "scaler_unsup": scaler_unsup,
+        "km_model": km_model,
         "df_k_eval": df_k_eval,
         "df_clustered": df_clustered,
         "pca_var": pca_var,
-        "centroids_df": centroids_df,
         "rf_final_full": rf_final_full,
         "feature_cols": feature_cols,
         "target_cols": target_cols,
@@ -200,8 +191,8 @@ def train_models(df_clean: pd.DataFrame):
     }
 
 
-def evaluate_dss(rf_final_full, scaler_unsup, centroids_df, feature_cols, q3, province, asthma, pneumonia, anemia):
-    """Menjalankan prediksi ML, pencocokan cluster, dan aturan prioritas Q3 aktual."""
+def evaluate_dss(rf_final_full, scaler_unsup, km_model, feature_cols, q3, province, asthma, pneumonia, anemia):
+    """Menjalankan prediksi ML, pencocokan cluster K-Means, dan aturan prioritas Q3 aktual."""
     in_df = pd.DataFrame(
         [
             {
@@ -215,9 +206,8 @@ def evaluate_dss(rf_final_full, scaler_unsup, centroids_df, feature_cols, q3, pr
     pred = rf_final_full.predict(in_df[feature_cols])[0]
     pred_asma, pred_pneu, pred_anem = float(pred[0]), float(pred[1]), float(pred[2])
 
-    x_scaled = scaler_unsup.transform(in_df[DISEASE_COLS])[0]
-    dists = {cid: float(np.linalg.norm(x_scaled - centroids_df.loc[cid].values)) for cid in centroids_df.index}
-    cluster_id = min(dists, key=dists.get)
+    x_scaled = scaler_unsup.transform(in_df[DISEASE_COLS])
+    cluster_id = int(km_model.predict(x_scaled)[0])
 
     q3_asma = float(q3["Asthma_Prevalence_pct"])
     q3_pneu = float(q3["Pneumonia_Prevalence_pct"])
@@ -264,14 +254,14 @@ def main():
         st.error("File `chronic_disease_children_trend.csv` tidak ditemukan di folder yang sama dengan `app.py`.")
         st.stop()
 
-    df_clean, n_raw, n_empty, q3 = load_and_clean_data(csv_path)
+    df_clean, n_raw, q3 = load_and_clean_data(csv_path)
     artifacts = train_models(df_clean)
     df_clustered = artifacts["df_clustered"]
 
     st.title("Dashboard Analitik Penyakit Kronis Anak di Indonesia (Tema 2)")
     st.caption(
-        "Perbandingan Hierarchical Clustering vs K-Means & Decision Tree vs Random Forest "
-        "pada dataset `chronic_disease_children_trend.csv`"
+        "Perbandingan K-Means vs Hierarchical Clustering & Decision Tree vs Random Forest "
+        "pada dataset `chronic_disease_children_trend.csv` (6 Provinsi, 2015–2023)"
     )
 
     # Sidebar filter
@@ -288,7 +278,7 @@ def main():
 
     # Ringkasan KPI
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Baris Valid / Mentah", f"{len(df_clean)} / {n_raw}", f"-{n_empty} baris kosong")
+    c1.metric("Total Data / Provinsi", f"{len(df_clean)} baris", f"{df_clean['Province'].nunique()} provinsi (2015–2023)")
     c2.metric("Rata-rata Asma", f"{df_view['Asthma_Prevalence_pct'].mean():.2f}%" if len(df_view) else "-")
     c3.metric("Rata-rata Pneumonia", f"{df_view['Pneumonia_Prevalence_pct'].mean():.2f}%" if len(df_view) else "-")
     c4.metric("Rata-rata Anemia", f"{df_view['Anemia_Prevalence_pct'].mean():.2f}%" if len(df_view) else "-")
@@ -338,13 +328,13 @@ def main():
 
     # --- TAB 2: CLUSTERING ---
     with tab2:
-        st.subheader("Perbandingan Hierarchical Clustering (Ward) vs K-Means (k = 3)")
-        row_k3 = artifacts["df_k_eval"].loc[artifacts["df_k_eval"]["k"] == 3].iloc[0]
+        st.subheader("Perbandingan K-Means vs Hierarchical Clustering (Optimal k = 4)")
+        row_k4 = artifacts["df_k_eval"].loc[artifacts["df_k_eval"]["k"] == 4].iloc[0]
 
         m1, m2, m3 = st.columns(3)
-        m1.metric("Jumlah Cluster Optimal", "k = 3")
-        m2.metric("Silhouette (HC vs K-Means)", f"{row_k3['HC Silhouette']:.4f}", f"{row_k3['HC Silhouette'] - row_k3['K-Means Silhouette']:+.4f} vs K-Means")
-        m3.metric("DBI (HC vs K-Means)", f"{row_k3['HC Davies-Bouldin']:.4f}", f"{row_k3['HC Davies-Bouldin'] - row_k3['K-Means Davies-Bouldin']:+.4f} vs K-Means", delta_color="inverse")
+        m1.metric("Model & k Terbaik", "K-Means (k = 4)")
+        m2.metric("Silhouette (K-Means vs HC)", f"{row_k4['K-Means Silhouette']:.4f}", f"{row_k4['K-Means Silhouette'] - row_k4['HC Silhouette']:+.4f} vs HC")
+        m3.metric("DBI (K-Means vs HC)", f"{row_k4['K-Means Davies-Bouldin']:.4f}", f"{row_k4['K-Means Davies-Bouldin'] - row_k4['HC Davies-Bouldin']:+.4f} vs HC", delta_color="inverse")
 
         col_l, col_r = st.columns([1.25, 1])
         with col_l:
@@ -356,35 +346,35 @@ def main():
                 color="Cluster_Label",
                 symbol="Province",
                 hover_data=["Province", "Year"] + DISEASE_COLS,
-                title=f"Proyeksi PCA 2D Cluster Hierarchical (Total Variansi: {pca_var.sum():.1f}%)",
+                title=f"Proyeksi PCA 2D Cluster K-Means (Total Variansi: {pca_var.sum():.1f}%)",
                 labels={
                     "PCA1": f"PCA 1 ({pca_var[0]:.1f}%)",
                     "PCA2": f"PCA 2 ({pca_var[1]:.1f}%)",
                     "Cluster_Label": "Cluster",
                 },
             )
-            fig_pca.update_traces(marker=dict(size=11))
+            fig_pca.update_traces(marker=dict(size=10))
             st.plotly_chart(fig_pca, width="stretch")
 
         with col_r:
-            st.markdown("**Dendrogram Profil Rata-rata Provinsi**")
+            st.markdown("**Dendrogram Profil Rata-rata Provinsi (Ward)**")
             prov_profile = df_clean.groupby("Province")[DISEASE_COLS].mean()
             X_prov_scaled = StandardScaler().fit_transform(prov_profile)
             Z_prov = linkage(X_prov_scaled, method="ward")
             fig_den, ax_den = plt.subplots(figsize=(5.5, 4.0))
-            dendrogram(Z_prov, labels=prov_profile.index, ax=ax_den, leaf_rotation=15, color_threshold=2.0)
+            dendrogram(Z_prov, labels=prov_profile.index, ax=ax_den, leaf_rotation=20, color_threshold=2.2)
             ax_den.set_ylabel("Jarak Ward")
-            ax_den.set_title("Kedekatan Antarprovinsi")
+            ax_den.set_title("Kedekatan 6 Provinsi")
             plt.tight_layout()
             st.pyplot(fig_den)
             plt.close(fig_den)
 
         col_b1, col_b2 = st.columns(2)
         with col_b1:
-            st.markdown("**Perbandingan Metrik HC vs K-Means (k = 2..5)**")
+            st.markdown("**Perbandingan Metrik K-Means vs HC (k = 2..5)**")
             st.dataframe(artifacts["df_k_eval"].round(4), width="stretch", hide_index=True)
         with col_b2:
-            st.markdown("**Rata-rata Profil Penyakit per Cluster (Hierarchical)**")
+            st.markdown("**Rata-rata Profil Penyakit per Cluster (K-Means, k = 4)**")
             cl_prof = df_clustered.groupby("Cluster_Label")[DISEASE_COLS].mean().round(2)
             cl_prof.columns = ["Asma (%)", "Pneumonia (%)", "Anemia (%)"]
             st.dataframe(cl_prof, width="stretch")
@@ -401,7 +391,7 @@ def main():
 
         c_t1, c_t2 = st.columns(2)
         with c_t1:
-            st.markdown("**Evaluasi Test Set Kronologis (2022–2023)**")
+            st.markdown("**Evaluasi Test Set Kronologis (2022–2023, n = 12)**")
             st.dataframe(artifacts["df_sup_comp"].round(4), width="stretch", hide_index=True)
         with c_t2:
             st.markdown("**Validasi TimeSeriesSplit (3 Fold Kronologis, Tanpa Shuffle)**")
@@ -456,7 +446,7 @@ def main():
     with tab4:
         st.subheader("Sistem Pendukung Keputusan (SPK) Berbasis Rule Q3 & ML")
         st.write(
-            "Proyeksi menggunakan Random Forest yang dilatih ulang pada seluruh pasangan historis (2015–2022) "
+            "Proyeksi menggunakan Random Forest yang dilatih ulang pada seluruh 48 pasangan historis (2015–2022) "
             "dengan aturan ambang batas kuartil atas (Q3) aktual dataset."
         )
 
@@ -473,7 +463,7 @@ def main():
         res = evaluate_dss(
             artifacts["rf_final_full"],
             artifacts["scaler_unsup"],
-            artifacts["centroids_df"],
+            artifacts["km_model"],
             artifacts["feature_cols"],
             q3,
             prov_in,

@@ -14,7 +14,7 @@ Repositori ini berisi notebook analisis lengkap (`Tema2_Clustering_dan_Prediksi_
 
 Pemantauan prevalensi penyakit kronis anak (asma, pneumonia, dan anemia) antarprovinsi diperlukan agar intervensi kesehatan daerah lebih tepat sasaran. Proyek ini menyelesaikan tiga komponen utama pada dataset `chronic_disease_children_trend.csv`:
 
-1. **Unsupervised Learning (`AgglomerativeClustering` Ward vs `KMeans`):** Mengelompokkan provinsi berdasarkan kesamaan profil prevalensi ketiga penyakit.
+1. **Unsupervised Learning (`KMeans` vs `AgglomerativeClustering`):** Mengelompokkan provinsi berdasarkan kesamaan profil prevalensi ketiga penyakit.
 2. **Supervised Learning (`DecisionTreeRegressor` vs `RandomForestRegressor`):** Memprediksi angka prevalensi tahun berikutnya ($t+1$) berdasarkan provinsi dan kondisi prevalensi tahun berjalan ($t$).
 3. **Prototype SPK (Streamlit):** Menggabungkan hasil proyeksi model terbaik, pemetaan cluster wilayah, dan aturan ambang batas Q3 aktual dataset menjadi rekomendasi intervensi kesehatan.
 
@@ -24,47 +24,49 @@ Pemantauan prevalensi penyakit kronis anak (asma, pneumonia, dan anemia) antarpr
 
 File: `chronic_disease_children_trend.csv`
 
-- **Ukuran data mentah:** 54 baris × 5 kolom (terdiri atas 30 baris data terisi dan 24 baris kosong total `NaN` yang dibersihkan saat preprocessing).
-- **Cakupan wilayah dan tahun:**
+- **Ukuran data:** 54 baris × 5 kolom (lengkap, 0 *missing value*, 0 duplikat).
+- **Cakupan wilayah dan tahun:** 6 provinsi × 9 tahun penuh (2015–2023):
+  - Bali (2015–2023, 9 baris)
+  - DKI Jakarta (2015–2023, 9 baris)
   - Jawa Barat (2015–2023, 9 baris)
   - Jawa Tengah (2015–2023, 9 baris)
   - Jawa Timur (2015–2023, 9 baris)
-  - Sumatera Selatan (2015–2017, 3 baris)
+  - Sumatera Selatan (2015–2023, 9 baris)
 - **Variabel & Nilai Kuartil Atas (Q3 / Persentil 75%):**
   - `Province` — Nama provinsi
   - `Year` — Tahun pencatatan
-  - `Asthma_Prevalence_pct` — Prevalensi asma pada anak (%, Q3 = `10.85%`)
-  - `Pneumonia_Prevalence_pct` — Prevalensi pneumonia pada anak (%, Q3 = `4.48%`)
-  - `Anemia_Prevalence_pct` — Prevalensi anemia pada anak (%, Q3 = `29.06%`)
+  - `Asthma_Prevalence_pct` — Prevalensi asma pada anak (%, Q3 = `10.33%`)
+  - `Pneumonia_Prevalence_pct` — Prevalensi pneumonia pada anak (%, Q3 = `7.48%`)
+  - `Anemia_Prevalence_pct` — Prevalensi anemia pada anak (%, Q3 = `29.53%`)
 
 ---
 
 ## Metodologi & Hasil Evaluasi
 
 ### 1. Preprocessing
-- Menghapus 24 baris kosong total (`NaN` di seluruh kolom) hingga tersisa 30 baris valid tanpa duplikat.
-- Mempertahankan dua nilai tinggi pneumonia di Sumatera Selatan (2016: 8,62%; 2017: 8,15%) karena merupakan kondisi epidemiologis nyata wilayah tersebut.
-- Menggunakan `StandardScaler` untuk normalisasi fitur clustering, serta `ColumnTransformer` (`OneHotEncoder` + `StandardScaler`) di dalam `Pipeline` regresi setelah split kronologis (`Year <= 2020` sebagai data latih [20 pasangan], `Year >= 2021` sebagai data uji [6 pasangan]). Fitur mentah `Year` tidak dimasukkan ke model pohon agar prediksi pada 2022–2024 tidak bergantung pada angka tahun di luar rentang latih.
+- Verifikasi 54 baris data (0 *missing value*, 0 duplikat, 0 *outlier* IQR) dan konversi tipe numerik.
+- Menggunakan `StandardScaler` untuk normalisasi fitur clustering, serta `ColumnTransformer` (`OneHotEncoder` + `StandardScaler`) di dalam `Pipeline` regresi setelah split kronologis (`Year <= 2020` sebagai data latih [36 pasangan], `Year >= 2021` sebagai data uji [12 pasangan]). Fitur mentah `Year` tidak dimasukkan ke model pohon agar prediksi pada 2022–2024 tidak bergantung pada angka tahun di luar rentang latih.
 
-### 2. Perbandingan Clustering (`k = 3`)
+### 2. Perbandingan Clustering (`k = 4`)
 
-| Algoritma | Silhouette Score | Davies–Bouldin Index | Pemisahan Provinsi |
-| :--- | :---: | :---: | :--- |
-| **Hierarchical Clustering (Ward)** | **0.4987** | **0.6191** | 100% murni per provinsi |
-| K-Means (`n_init=10`) | 0.4932 | 0.6909 | 1 tahun Jateng (2018) tercampur ke Sumsel |
+| Algoritma | Silhouette Score | Davies–Bouldin Index |
+| :--- | :---: | :---: |
+| **K-Means (`n_init=10`)** | **0.4620** | **0.7436** |
+| Hierarchical Clustering (Ward) | 0.4122 | 0.8315 |
 
-| Cluster (Hierarchical) | Anggota Provinsi | Rata-rata Asma | Rata-rata Pneumonia | Rata-rata Anemia | Karakteristik Utama |
+| Cluster (K-Means, `k = 4`) | Dominasi Wilayah | Rata-rata Asma | Rata-rata Pneumonia | Rata-rata Anemia | Karakteristik Utama |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **Cluster 0** | Jawa Barat, Jawa Tengah | 10,84% | 3,82% | 28,59% | Beban ganda asma dan anemia tinggi |
-| **Cluster 1** | Sumatera Selatan | 7,61% | 7,60% | 24,93% | Risiko pneumonia tertinggi |
-| **Cluster 2** | Jawa Timur | 7,09% | 3,31% | 23,57% | Prevalensi relatif rendah-sedang |
+| **Cluster 0** | Jawa Timur, sebagian Sumsel | 7,26% | 3,99% | 23,82% | Prevalensi relatif rendah-sedang |
+| **Cluster 1** | Bali, sebagian Sumsel | 6,82% | 6,68% | 30,21% | Beban anemia tinggi & pneumonia sedang |
+| **Cluster 2** | Jawa Barat, Jawa Tengah, Bali (1 thn) | 10,81% | 3,97% | 28,81% | Beban ganda asma dan anemia tinggi |
+| **Cluster 3** | DKI Jakarta, sebagian Sumsel | 7,63% | 9,32% | 21,43% | Risiko pneumonia tertinggi |
 
 ### 3. Perbandingan Regresi Tren Tahun Berikutnya (Test Set 2022–2023 & `TimeSeriesSplit`)
 
 | Model | Test MAE (%) | Test RMSE (%) | Test MAPE (%) | Test R² | TSCV Mean MAE (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Decision Tree (`max_depth=4`) | 1.1169 | 1.3061 | 13.28% | 0.4296 | 1.4041 |
-| **Random Forest (`n=100`, `max_depth=4`)** | **0.7842** | **1.0248** | **12.00%** | **0.5625** | **1.0964** |
+| Decision Tree (`max_depth=4`) | 1.5679 | 1.9940 | 16.40% | 0.2589 | 1.5189 |
+| **Random Forest (`n=100`, `max_depth=4`)** | **1.2284** | **1.6459** | **13.95%** | **0.5420** | **1.2676** |
 
 ---
 
@@ -74,7 +76,7 @@ File: `chronic_disease_children_trend.csv`
 .
 ├── Tema2_Clustering_dan_Prediksi_Penyakit_Kronis_Anak.ipynb  # Notebook utama (EDA, Preprocessing, Perbandingan Model, Evaluasi, SPK)
 ├── app.py                                                    # Dashboard analitik & SPK interaktif berbasis Streamlit
-├── chronic_disease_children_trend.csv                        # Dataset prevalensi penyakit kronis anak
+├── chronic_disease_children_trend.csv                        # Dataset prevalensi penyakit kronis anak (54 baris, 6 provinsi)
 ├── requirements.txt                                          # Daftar dependensi Python
 ├── .gitignore                                                # Daftar file/folder lokal yang dikecualikan dari Git
 └── README.md                                                 # Dokumentasi proyek
