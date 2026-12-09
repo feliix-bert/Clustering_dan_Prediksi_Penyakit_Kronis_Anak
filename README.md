@@ -15,7 +15,7 @@ Repositori ini berisi notebook analisis lengkap (`Tema2_Clustering_dan_Prediksi_
 Pemantauan prevalensi penyakit kronis anak (asma, pneumonia, dan anemia) antarprovinsi diperlukan agar intervensi kesehatan daerah lebih tepat sasaran. Proyek ini menyelesaikan tiga komponen utama pada dataset `chronic_disease_children_trend.csv`:
 
 1. **Unsupervised Learning (`AgglomerativeClustering` Ward vs `KMeans`):** Mengelompokkan provinsi berdasarkan kesamaan profil prevalensi ketiga penyakit.
-2. **Supervised Learning (`RandomForestRegressor` vs `DecisionTreeRegressor` vs *Naive* & *Mean Baseline*):** Memprediksi angka prevalensi tahun berikutnya ($t+1$) berdasarkan provinsi dan kondisi prevalensi tahun berjalan ($t$).
+2. **Supervised Learning (`DecisionTreeRegressor` vs `RandomForestRegressor`):** Memprediksi angka prevalensi tahun berikutnya ($t+1$) berdasarkan provinsi dan kondisi prevalensi tahun berjalan ($t$).
 3. **Prototype SPK (Streamlit):** Menggabungkan hasil proyeksi model terbaik, pemetaan cluster wilayah, dan aturan ambang batas Q3 aktual dataset menjadi rekomendasi intervensi kesehatan.
 
 ---
@@ -63,10 +63,8 @@ File: `chronic_disease_children_trend.csv`
 
 | Model | Test MAE (%) | Test RMSE (%) | Test MAPE (%) | Test R² | TSCV Mean MAE (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Baseline: Mean Train | 1.5981 | 1.7307 | 21.12% | -0.1167 | 1.7344 |
-| Pembanding: Decision Tree (`max_depth=4`) | 1.1169 | 1.3061 | 13.28% | 0.4296 | 1.4041 |
-| Baseline: Naive Persistence ($y_{t+1} = y_t$) | 1.0050 | 1.1827 | 14.17% | 0.3595 | 1.1885 |
-| **Utama: Random Forest (`n=100`, `max_depth=4`)** | **0.7842** | **1.0248** | **12.00%** | **0.5625** | **1.0964** |
+| Decision Tree (`max_depth=4`) | 1.1169 | 1.3061 | 13.28% | 0.4296 | 1.4041 |
+| **Random Forest (`n=100`, `max_depth=4`)** | **0.7842** | **1.0248** | **12.00%** | **0.5625** | **1.0964** |
 
 ---
 

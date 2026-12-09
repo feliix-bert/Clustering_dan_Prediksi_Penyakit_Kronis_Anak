@@ -10,7 +10,6 @@ from scipy.cluster.hierarchy import dendrogram, linkage
 from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
-from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import (
     davies_bouldin_score,
@@ -129,7 +128,6 @@ def train_models(df_clean: pd.DataFrame):
     test_df = df_reg[df_reg["Year"] >= 2021].copy()
     feature_cols = ["Province"] + DISEASE_COLS
 
-    mean_base = DummyRegressor(strategy="mean").fit(train_df[DISEASE_COLS], train_df[target_cols])
     dt_pipeline = Pipeline(
         steps=[("preprocessor", make_preprocessor()), ("model", DecisionTreeRegressor(max_depth=4, random_state=42))]
     ).fit(train_df[feature_cols], train_df[target_cols])
@@ -139,10 +137,8 @@ def train_models(df_clean: pd.DataFrame):
 
     y_test_true = test_df[target_cols].values
     preds_map = {
-        "Baseline: Mean Train": mean_base.predict(test_df[DISEASE_COLS]),
-        "Baseline: Naive (y_t+1 = y_t)": test_df[DISEASE_COLS].values,
-        "Pembanding: DecisionTree (d=4)": dt_pipeline.predict(test_df[feature_cols]),
-        "Utama: RandomForest (n=100, d=4)": rf_pipeline.predict(test_df[feature_cols]),
+        "DecisionTree (max_depth=4)": dt_pipeline.predict(test_df[feature_cols]),
+        "RandomForest (n=100, max_depth=4)": rf_pipeline.predict(test_df[feature_cols]),
     }
 
     comp_rows = []
@@ -162,10 +158,8 @@ def train_models(df_clean: pd.DataFrame):
     tscv = TimeSeriesSplit(n_splits=3)
     tscv_rows = []
     for name, fn in [
-        ("Baseline: Mean Train", lambda tr, va: DummyRegressor(strategy="mean").fit(tr[DISEASE_COLS], tr[target_cols]).predict(va[DISEASE_COLS])),
-        ("Baseline: Naive (y_t+1 = y_t)", lambda tr, va: va[DISEASE_COLS].values),
-        ("Pembanding: DecisionTree (d=4)", lambda tr, va: Pipeline([("pre", make_preprocessor()), ("m", DecisionTreeRegressor(max_depth=4, random_state=42))]).fit(tr[feature_cols], tr[target_cols]).predict(va[feature_cols])),
-        ("Utama: RandomForest (n=100, d=4)", lambda tr, va: Pipeline([("pre", make_preprocessor()), ("m", RandomForestRegressor(n_estimators=100, max_depth=4, random_state=42))]).fit(tr[feature_cols], tr[target_cols]).predict(va[feature_cols])),
+        ("DecisionTree (max_depth=4)", lambda tr, va: Pipeline([("pre", make_preprocessor()), ("m", DecisionTreeRegressor(max_depth=4, random_state=42))]).fit(tr[feature_cols], tr[target_cols]).predict(va[feature_cols])),
+        ("RandomForest (n=100, max_depth=4)", lambda tr, va: Pipeline([("pre", make_preprocessor()), ("m", RandomForestRegressor(n_estimators=100, max_depth=4, random_state=42))]).fit(tr[feature_cols], tr[target_cols]).predict(va[feature_cols])),
     ]:
         maes, rmses = [], []
         for tr_i, va_i in tscv.split(df_reg):
@@ -176,8 +170,8 @@ def train_models(df_clean: pd.DataFrame):
         tscv_rows.append({"Model": name, "TSCV Mean MAE (%)": float(np.mean(maes)), "TSCV Mean RMSE (%)": float(np.mean(rmses))})
     df_tscv = pd.DataFrame(tscv_rows)
 
-    y_test_pred = preds_map["Utama: RandomForest (n=100, d=4)"]
-    sup_metrics = df_sup_comp.loc[df_sup_comp["Model"] == "Utama: RandomForest (n=100, d=4)"].iloc[0].to_dict()
+    y_test_pred = preds_map["RandomForest (n=100, max_depth=4)"]
+    sup_metrics = df_sup_comp.loc[df_sup_comp["Model"] == "RandomForest (n=100, max_depth=4)"].iloc[0].to_dict()
 
     ohe_names = rf_pipeline.named_steps["preprocessor"].named_transformers_["prov_ohe"].get_feature_names_out(["Province"])
     feat_names = list(ohe_names) + DISEASE_COLS
@@ -276,7 +270,7 @@ def main():
 
     st.title("Dashboard Analitik Penyakit Kronis Anak di Indonesia (Tema 2)")
     st.caption(
-        "Perbandingan Hierarchical Clustering vs K-Means & Random Forest vs Decision Tree + Baseline "
+        "Perbandingan Hierarchical Clustering vs K-Means & Decision Tree vs Random Forest "
         "pada dataset `chronic_disease_children_trend.csv`"
     )
 
@@ -397,7 +391,7 @@ def main():
 
     # --- TAB 3: SUPERVISED ---
     with tab3:
-        st.subheader("Perbandingan Prediksi Tren (Baseline vs Decision Tree vs Random Forest)")
+        st.subheader("Perbandingan Prediksi Tren (Decision Tree vs Random Forest)")
         sm = artifacts["sup_metrics"]
         s1, s2, s3, s4 = st.columns(4)
         s1.metric("MAE RF (Test 2022–2023)", f"{sm['MAE (%)']:.4f}%")
