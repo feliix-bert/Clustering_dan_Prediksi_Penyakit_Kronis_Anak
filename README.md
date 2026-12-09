@@ -128,4 +128,15 @@ pip install -r requirements.txt
 
 - **Mata Kuliah:** Pembelajaran Mesin
 - **Dosen Pengampu:** Rizki Kurniati, M.T.
-- **Program Studi:** Teknik Informatika (Reguler) — Fakultas Ilmu Komputer, Universitas Sriwijaya
+- **Program Studi / Kelas:** Teknik Informatika — Reguler (L2), Fakultas Ilmu Komputer, Universitas Sriwijaya
+
+**Anggota Kelompok:**
+
+| No. | Nama Lengkap | NIM | Kelas |
+| :---: | :--- | :--- | :---: |
+| 1 | Alif Salsabil Salam | 09021182530019 | L2 |
+| 2 | Fadila Mumtazah | 09021182530030 | L2 |
+| 3 | Felix Gilbert | 09021282530114 | L2 |
+| 4 | Galih Artha Ditha | 09021282530037 | L2 |
+| 5 | Rahmad Febriansyah | 09021182530027 | L2 |
+| 6 | Rana Kayla Ashadi | 09021182530021 | L2 |
