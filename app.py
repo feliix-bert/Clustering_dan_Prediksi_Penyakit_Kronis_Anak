@@ -7,9 +7,10 @@ import matplotlib.pyplot as plt
 import streamlit as st
 
 from scipy.cluster.hierarchy import dendrogram, linkage
-from sklearn.cluster import AgglomerativeClustering
+from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import (
     davies_bouldin_score,
@@ -18,8 +19,10 @@ from sklearn.metrics import (
     root_mean_squared_error,
     silhouette_score,
 )
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.tree import DecisionTreeRegressor
 
 
 st.set_page_config(
@@ -45,6 +48,15 @@ CLUSTER_NAMES = {
 }
 
 
+def make_preprocessor():
+    return ColumnTransformer(
+        transformers=[
+            ("prov_ohe", OneHotEncoder(sparse_output=False, handle_unknown="ignore"), ["Province"]),
+            ("num_scaler", StandardScaler(), DISEASE_COLS),
+        ]
+    )
+
+
 @st.cache_data
 def load_and_clean_data(csv_path: str):
     """Membaca dataset dan membersihkan baris kosong total."""
@@ -57,24 +69,28 @@ def load_and_clean_data(csv_path: str):
     for col in DISEASE_COLS:
         df_clean[col] = pd.to_numeric(df_clean[col], errors="raise")
 
-    return df_clean, n_raw, n_empty
+    q3 = df_clean[DISEASE_COLS].quantile(0.75).to_dict()
+    return df_clean, n_raw, n_empty, q3
 
 
 @st.cache_resource
 def train_models(df_clean: pd.DataFrame):
-    """Melatih model Unsupervised (Hierarchical) dan Supervised (Random Forest)."""
-    # --- 1. Unsupervised: Hierarchical Clustering (Ward, k=3) ---
+    """Melatih dan membandingkan model Unsupervised dan Supervised."""
+    # --- 1. Unsupervised: Hierarchical Clustering vs K-Means ---
     scaler_unsup = StandardScaler()
     X_unsup_scaled = scaler_unsup.fit_transform(df_clean[DISEASE_COLS])
 
     k_eval = []
     for k in [2, 3, 4, 5]:
-        labels_k = AgglomerativeClustering(n_clusters=k, linkage="ward").fit_predict(X_unsup_scaled)
+        labels_hc = AgglomerativeClustering(n_clusters=k, linkage="ward").fit_predict(X_unsup_scaled)
+        labels_km = KMeans(n_clusters=k, random_state=42, n_init=10).fit_predict(X_unsup_scaled)
         k_eval.append(
             {
                 "k": k,
-                "Silhouette Score": silhouette_score(X_unsup_scaled, labels_k),
-                "Davies-Bouldin Index": davies_bouldin_score(X_unsup_scaled, labels_k),
+                "HC Silhouette": silhouette_score(X_unsup_scaled, labels_hc),
+                "K-Means Silhouette": silhouette_score(X_unsup_scaled, labels_km),
+                "HC Davies-Bouldin": davies_bouldin_score(X_unsup_scaled, labels_hc),
+                "K-Means Davies-Bouldin": davies_bouldin_score(X_unsup_scaled, labels_km),
             }
         )
     df_k_eval = pd.DataFrame(k_eval)
@@ -99,100 +115,135 @@ def train_models(df_clean: pd.DataFrame):
         .mean()
     )
 
-    # --- 2. Supervised: Random Forest Regressor (lag-1: t -> t+1) ---
+    # --- 2. Supervised: Baseline, DecisionTree vs RandomForest (lag-1: t -> t+1) ---
     df_sorted = df_clean.sort_values(["Province", "Year"]).copy()
     target_cols = [f"Next_{c}" for c in DISEASE_COLS]
     for col, t_col in zip(DISEASE_COLS, target_cols):
         df_sorted[t_col] = df_sorted.groupby("Province")[col].shift(-1)
     df_sorted["Next_Year"] = df_sorted.groupby("Province")["Year"].shift(-1)
 
-    df_reg = df_sorted.dropna(subset=target_cols).copy()
+    df_reg = df_sorted.dropna(subset=target_cols).sort_values(["Year", "Province"]).reset_index(drop=True)
     df_reg["Next_Year"] = df_reg["Next_Year"].astype(int)
 
     train_df = df_reg[df_reg["Year"] <= 2020].copy()
     test_df = df_reg[df_reg["Year"] >= 2021].copy()
-    feature_cols = ["Province", "Year"] + DISEASE_COLS
+    feature_cols = ["Province"] + DISEASE_COLS
 
-    preprocessor = ColumnTransformer(
-        transformers=[
-            ("prov_ohe", OneHotEncoder(sparse_output=False, handle_unknown="ignore"), ["Province"]),
-            ("num_scaler", StandardScaler(), ["Year"] + DISEASE_COLS),
-        ]
-    )
+    mean_base = DummyRegressor(strategy="mean").fit(train_df[DISEASE_COLS], train_df[target_cols])
+    dt_pipeline = Pipeline(
+        steps=[("preprocessor", make_preprocessor()), ("model", DecisionTreeRegressor(max_depth=4, random_state=42))]
+    ).fit(train_df[feature_cols], train_df[target_cols])
     rf_pipeline = Pipeline(
-        steps=[
-            ("preprocessor", preprocessor),
-            ("model", RandomForestRegressor(n_estimators=100, max_depth=4, random_state=42)),
-        ]
-    )
-    rf_pipeline.fit(train_df[feature_cols], train_df[target_cols])
+        steps=[("preprocessor", make_preprocessor()), ("model", RandomForestRegressor(n_estimators=100, max_depth=4, random_state=42))]
+    ).fit(train_df[feature_cols], train_df[target_cols])
 
-    y_test_pred = rf_pipeline.predict(test_df[feature_cols])
     y_test_true = test_df[target_cols].values
-
-    sup_metrics = {
-        "MAE": mean_absolute_error(y_test_true, y_test_pred),
-        "RMSE": root_mean_squared_error(y_test_true, y_test_pred),
-        "MAPE": float(np.mean(np.abs((y_test_true - y_test_pred) / y_test_true)) * 100),
-        "R2": r2_score(y_test_true, y_test_pred),
+    preds_map = {
+        "Baseline: Mean Train": mean_base.predict(test_df[DISEASE_COLS]),
+        "Baseline: Naive (y_t+1 = y_t)": test_df[DISEASE_COLS].values,
+        "Pembanding: DecisionTree (d=4)": dt_pipeline.predict(test_df[feature_cols]),
+        "Utama: RandomForest (n=100, d=4)": rf_pipeline.predict(test_df[feature_cols]),
     }
 
+    comp_rows = []
+    for name, yp in preds_map.items():
+        comp_rows.append(
+            {
+                "Model": name,
+                "MAE (%)": mean_absolute_error(y_test_true, yp),
+                "RMSE (%)": root_mean_squared_error(y_test_true, yp),
+                "MAPE (%)": float(np.mean(np.abs((y_test_true - yp) / y_test_true)) * 100),
+                "R2": r2_score(y_test_true, yp),
+            }
+        )
+    df_sup_comp = pd.DataFrame(comp_rows)
+
+    # TimeSeriesSplit (3 fold kronologis tanpa shuffle)
+    tscv = TimeSeriesSplit(n_splits=3)
+    tscv_rows = []
+    for name, fn in [
+        ("Baseline: Mean Train", lambda tr, va: DummyRegressor(strategy="mean").fit(tr[DISEASE_COLS], tr[target_cols]).predict(va[DISEASE_COLS])),
+        ("Baseline: Naive (y_t+1 = y_t)", lambda tr, va: va[DISEASE_COLS].values),
+        ("Pembanding: DecisionTree (d=4)", lambda tr, va: Pipeline([("pre", make_preprocessor()), ("m", DecisionTreeRegressor(max_depth=4, random_state=42))]).fit(tr[feature_cols], tr[target_cols]).predict(va[feature_cols])),
+        ("Utama: RandomForest (n=100, d=4)", lambda tr, va: Pipeline([("pre", make_preprocessor()), ("m", RandomForestRegressor(n_estimators=100, max_depth=4, random_state=42))]).fit(tr[feature_cols], tr[target_cols]).predict(va[feature_cols])),
+    ]:
+        maes, rmses = [], []
+        for tr_i, va_i in tscv.split(df_reg):
+            tr_f, va_f = df_reg.iloc[tr_i], df_reg.iloc[va_i]
+            p = fn(tr_f, va_f)
+            maes.append(mean_absolute_error(va_f[target_cols].values, p))
+            rmses.append(root_mean_squared_error(va_f[target_cols].values, p))
+        tscv_rows.append({"Model": name, "TSCV Mean MAE (%)": float(np.mean(maes)), "TSCV Mean RMSE (%)": float(np.mean(rmses))})
+    df_tscv = pd.DataFrame(tscv_rows)
+
+    y_test_pred = preds_map["Utama: RandomForest (n=100, d=4)"]
+    sup_metrics = df_sup_comp.loc[df_sup_comp["Model"] == "Utama: RandomForest (n=100, d=4)"].iloc[0].to_dict()
+
     ohe_names = rf_pipeline.named_steps["preprocessor"].named_transformers_["prov_ohe"].get_feature_names_out(["Province"])
-    feat_names = list(ohe_names) + ["Year"] + DISEASE_COLS
+    feat_names = list(ohe_names) + DISEASE_COLS
     feat_imp = pd.Series(rf_pipeline.named_steps["model"].feature_importances_, index=feat_names).sort_values(ascending=True)
+
+    # Refit RandomForest pada seluruh 26 pasangan historis untuk proyeksi SPK
+    rf_final_full = Pipeline(
+        steps=[("preprocessor", make_preprocessor()), ("model", RandomForestRegressor(n_estimators=100, max_depth=4, random_state=42))]
+    ).fit(df_reg[feature_cols], df_reg[target_cols])
 
     return {
         "scaler_unsup": scaler_unsup,
-        "X_unsup_scaled": X_unsup_scaled,
         "df_k_eval": df_k_eval,
         "df_clustered": df_clustered,
         "pca_var": pca_var,
         "centroids_df": centroids_df,
-        "rf_pipeline": rf_pipeline,
+        "rf_final_full": rf_final_full,
         "feature_cols": feature_cols,
         "target_cols": target_cols,
         "test_df": test_df,
         "y_test_pred": y_test_pred,
         "sup_metrics": sup_metrics,
+        "df_sup_comp": df_sup_comp,
+        "df_tscv": df_tscv,
         "feat_imp": feat_imp,
     }
 
 
-def evaluate_dss(rf_pipeline, scaler_unsup, centroids_df, feature_cols, province, year, asthma, pneumonia, anemia):
-    """Menjalankan prediksi ML, pencocokan cluster, dan aturan prioritas kesehatan."""
+def evaluate_dss(rf_final_full, scaler_unsup, centroids_df, feature_cols, q3, province, asthma, pneumonia, anemia):
+    """Menjalankan prediksi ML, pencocokan cluster, dan aturan prioritas Q3 aktual."""
     in_df = pd.DataFrame(
         [
             {
                 "Province": province,
-                "Year": int(year),
                 "Asthma_Prevalence_pct": float(asthma),
                 "Pneumonia_Prevalence_pct": float(pneumonia),
                 "Anemia_Prevalence_pct": float(anemia),
             }
         ]
     )
-    pred = rf_pipeline.predict(in_df[feature_cols])[0]
+    pred = rf_final_full.predict(in_df[feature_cols])[0]
     pred_asma, pred_pneu, pred_anem = float(pred[0]), float(pred[1]), float(pred[2])
 
     x_scaled = scaler_unsup.transform(in_df[DISEASE_COLS])[0]
     dists = {cid: float(np.linalg.norm(x_scaled - centroids_df.loc[cid].values)) for cid in centroids_df.index}
     cluster_id = min(dists, key=dists.get)
 
+    q3_asma = float(q3["Asthma_Prevalence_pct"])
+    q3_pneu = float(q3["Pneumonia_Prevalence_pct"])
+    q3_anem = float(q3["Anemia_Prevalence_pct"])
+
     recs = []
-    if asthma >= 10.0 or pred_asma >= 10.0:
-        recs.append(("Asma (Prioritas)", "Tingkatkan edukasi rumah bebas asap rokok, pemantauan polusi, dan ketersediaan pelega napas di Puskesmas."))
-    if pneumonia >= 5.0 or pred_pneu >= 5.0:
-        recs.append(("Pneumonia (Prioritas)", "Percepat cakupan imunisasi PCV, skrining dini napas cepat anak di Posyandu, dan perbaikan ventilasi rumah."))
-    if anemia >= 27.0 or pred_anem >= 27.0:
-        recs.append(("Anemia (Prioritas)", "Jalankan suplementasi zat besi, PMT tinggi protein/zat besi, serta pemeriksaan Hb berkala."))
+    if asthma >= q3_asma or pred_asma >= q3_asma:
+        recs.append((f"Asma (>= Q3 {q3_asma:.2f}%)", "Tingkatkan edukasi rumah bebas asap rokok, pemantauan polusi, dan ketersediaan pelega napas di Puskesmas."))
+    if pneumonia >= q3_pneu or pred_pneu >= q3_pneu:
+        recs.append((f"Pneumonia (>= Q3 {q3_pneu:.2f}%)", "Percepat cakupan imunisasi PCV, skrining dini napas cepat anak di Posyandu, dan perbaikan ventilasi rumah."))
+    if anemia >= q3_anem or pred_anem >= q3_anem:
+        recs.append((f"Anemia (>= Q3 {q3_anem:.2f}%)", "Jalankan suplementasi zat besi, PMT tinggi protein/zat besi, serta pemeriksaan Hb berkala."))
     if not recs:
-        recs.append(("Pemeliharaan", "Pertahankan surveilans rutin dan edukasi gizi seimbang agar prevalensi tetap terkendali."))
+        recs.append(("Pemeliharaan", "Angka saat ini dan proyeksi di bawah ambang Q3; pertahankan surveilans rutin dan edukasi gizi seimbang."))
 
     n_alerts = sum(
         [
-            asthma >= 10.0 or pred_asma >= 10.0,
-            pneumonia >= 5.0 or pred_pneu >= 5.0,
-            anemia >= 27.0 or pred_anem >= 27.0,
+            asthma >= q3_asma or pred_asma >= q3_asma,
+            pneumonia >= q3_pneu or pred_pneu >= q3_pneu,
+            anemia >= q3_anem or pred_anem >= q3_anem,
         ]
     )
     if n_alerts >= 2:
@@ -219,14 +270,14 @@ def main():
         st.error("File `chronic_disease_children_trend.csv` tidak ditemukan di folder yang sama dengan `app.py`.")
         st.stop()
 
-    df_clean, n_raw, n_empty = load_and_clean_data(csv_path)
+    df_clean, n_raw, n_empty, q3 = load_and_clean_data(csv_path)
     artifacts = train_models(df_clean)
     df_clustered = artifacts["df_clustered"]
 
     st.title("Dashboard Analitik Penyakit Kronis Anak di Indonesia (Tema 2)")
     st.caption(
-        "Clustering Provinsi (Hierarchical Clustering — Ward) & Prediksi Tren Tahun Berikutnya "
-        "(Random Forest Regressor) pada dataset `chronic_disease_children_trend.csv`"
+        "Perbandingan Hierarchical Clustering vs K-Means & Random Forest vs Decision Tree + Baseline "
+        "pada dataset `chronic_disease_children_trend.csv`"
     )
 
     # Sidebar filter
@@ -293,14 +344,13 @@ def main():
 
     # --- TAB 2: CLUSTERING ---
     with tab2:
-        st.subheader("Evaluasi & Visualisasi Hierarchical Clustering (Ward, k = 3)")
-        sil_3 = float(artifacts["df_k_eval"].loc[artifacts["df_k_eval"]["k"] == 3, "Silhouette Score"].iloc[0])
-        dbi_3 = float(artifacts["df_k_eval"].loc[artifacts["df_k_eval"]["k"] == 3, "Davies-Bouldin Index"].iloc[0])
+        st.subheader("Perbandingan Hierarchical Clustering (Ward) vs K-Means (k = 3)")
+        row_k3 = artifacts["df_k_eval"].loc[artifacts["df_k_eval"]["k"] == 3].iloc[0]
 
         m1, m2, m3 = st.columns(3)
         m1.metric("Jumlah Cluster Optimal", "k = 3")
-        m2.metric("Silhouette Score", f"{sil_3:.4f}")
-        m3.metric("Davies-Bouldin Index", f"{dbi_3:.4f}")
+        m2.metric("Silhouette (HC vs K-Means)", f"{row_k3['HC Silhouette']:.4f}", f"{row_k3['HC Silhouette'] - row_k3['K-Means Silhouette']:+.4f} vs K-Means")
+        m3.metric("DBI (HC vs K-Means)", f"{row_k3['HC Davies-Bouldin']:.4f}", f"{row_k3['HC Davies-Bouldin'] - row_k3['K-Means Davies-Bouldin']:+.4f} vs K-Means", delta_color="inverse")
 
         col_l, col_r = st.columns([1.25, 1])
         with col_l:
@@ -312,7 +362,7 @@ def main():
                 color="Cluster_Label",
                 symbol="Province",
                 hover_data=["Province", "Year"] + DISEASE_COLS,
-                title=f"Proyeksi PCA 2D Cluster (Total Variansi: {pca_var.sum():.1f}%)",
+                title=f"Proyeksi PCA 2D Cluster Hierarchical (Total Variansi: {pca_var.sum():.1f}%)",
                 labels={
                     "PCA1": f"PCA 1 ({pca_var[0]:.1f}%)",
                     "PCA2": f"PCA 2 ({pca_var[1]:.1f}%)",
@@ -337,23 +387,31 @@ def main():
 
         col_b1, col_b2 = st.columns(2)
         with col_b1:
-            st.markdown("**Perbandingan Metrik untuk k = 2..5**")
+            st.markdown("**Perbandingan Metrik HC vs K-Means (k = 2..5)**")
             st.dataframe(artifacts["df_k_eval"].round(4), width="stretch", hide_index=True)
         with col_b2:
-            st.markdown("**Rata-rata Profil Penyakit per Cluster**")
+            st.markdown("**Rata-rata Profil Penyakit per Cluster (Hierarchical)**")
             cl_prof = df_clustered.groupby("Cluster_Label")[DISEASE_COLS].mean().round(2)
             cl_prof.columns = ["Asma (%)", "Pneumonia (%)", "Anemia (%)"]
             st.dataframe(cl_prof, width="stretch")
 
     # --- TAB 3: SUPERVISED ---
     with tab3:
-        st.subheader("Evaluasi Random Forest Regressor (Prediksi Tahun t -> t+1)")
+        st.subheader("Perbandingan Prediksi Tren (Baseline vs Decision Tree vs Random Forest)")
         sm = artifacts["sup_metrics"]
         s1, s2, s3, s4 = st.columns(4)
-        s1.metric("MAE (Test 2022–2023)", f"{sm['MAE']:.3f}%")
-        s2.metric("RMSE (Test 2022–2023)", f"{sm['RMSE']:.3f}%")
-        s3.metric("MAPE (Test 2022–2023)", f"{sm['MAPE']:.2f}%")
-        s4.metric("R² (Test 2022–2023)", f"{sm['R2']:.3f}")
+        s1.metric("MAE RF (Test 2022–2023)", f"{sm['MAE (%)']:.4f}%")
+        s2.metric("RMSE RF (Test 2022–2023)", f"{sm['RMSE (%)']:.4f}%")
+        s3.metric("MAPE RF (Test 2022–2023)", f"{sm['MAPE (%)']:.2f}%")
+        s4.metric("R² RF (Test 2022–2023)", f"{sm['R2']:.4f}")
+
+        c_t1, c_t2 = st.columns(2)
+        with c_t1:
+            st.markdown("**Evaluasi Test Set Kronologis (2022–2023)**")
+            st.dataframe(artifacts["df_sup_comp"].round(4), width="stretch", hide_index=True)
+        with c_t2:
+            st.markdown("**Validasi TimeSeriesSplit (3 Fold Kronologis, Tanpa Shuffle)**")
+            st.dataframe(artifacts["df_tscv"].round(4), width="stretch", hide_index=True)
 
         test_df = artifacts["test_df"].copy()
         y_pred = artifacts["y_test_pred"]
@@ -362,7 +420,7 @@ def main():
         pred_tbl = test_df[["Province", "Year", "Next_Year"]].copy()
         for i, short in enumerate(["Asma", "Pneumonia", "Anemia"]):
             pred_tbl[f"Aktual {short} (%)"] = test_df[target_cols[i]].values
-            pred_tbl[f"Prediksi {short} (%)"] = np.round(y_pred[:, i], 2)
+            pred_tbl[f"Prediksi RF {short} (%)"] = np.round(y_pred[:, i], 2)
 
         col_s1, col_s2 = st.columns(2)
         with col_s1:
@@ -376,7 +434,7 @@ def main():
                 x="Aktual (%)",
                 y="Prediksi (%)",
                 color="Penyakit",
-                title="Aktual vs Prediksi (Data Uji 2022–2023)",
+                title="Aktual vs Prediksi Random Forest (Data Uji 2022–2023)",
             )
             min_v = min(df_sc["Aktual (%)"].min(), df_sc["Prediksi (%)"].min()) - 1
             max_v = max(df_sc["Aktual (%)"].max(), df_sc["Prediksi (%)"].max()) + 1
@@ -397,15 +455,15 @@ def main():
             )
             st.plotly_chart(fig_fi, width="stretch")
 
-        st.markdown("**Tabel Perbandingan Aktual vs Prediksi pada Data Uji**")
-        st.dataframe(pred_tbl.reset_index(drop=True), width="stretch")
+        st.markdown("**Tabel Perbandingan Aktual vs Prediksi Random Forest pada Data Uji**")
+        st.dataframe(pred_tbl.reset_index(drop=True), width="stretch", hide_index=True)
 
     # --- TAB 4: SPK ---
     with tab4:
-        st.subheader("Sistem Pendukung Keputusan (SPK) Berbasis Rule & ML")
+        st.subheader("Sistem Pendukung Keputusan (SPK) Berbasis Rule Q3 & ML")
         st.write(
-            "Masukkan atau pilih kondisi prevalensi tahun berjalan untuk melihat prediksi tahun berikutnya, "
-            "kelompok cluster wilayahnya, serta rekomendasi intervensi kesehatan."
+            "Proyeksi menggunakan Random Forest yang dilatih ulang pada seluruh pasangan historis (2015–2022) "
+            "dengan aturan ambang batas kuartil atas (Q3) aktual dataset."
         )
 
         col_in1, col_in2 = st.columns([1, 1.3])
@@ -419,12 +477,12 @@ def main():
             anem_in = st.slider("Prevalensi Anemia Saat Ini (%)", 0.0, 50.0, float(latest_row["Anemia_Prevalence_pct"]), 0.1, key=f"anem_{prov_in}")
 
         res = evaluate_dss(
-            artifacts["rf_pipeline"],
+            artifacts["rf_final_full"],
             artifacts["scaler_unsup"],
             artifacts["centroids_df"],
             artifacts["feature_cols"],
+            q3,
             prov_in,
-            year_in,
             asma_in,
             pneu_in,
             anem_in,
@@ -439,12 +497,15 @@ def main():
             p2.metric(f"Prediksi Pneumonia ({int(year_in)+1})", f"{res['pred_pneu']:.2f}%", f"{res['pred_pneu'] - pneu_in:+.2f}%")
             p3.metric(f"Prediksi Anemia ({int(year_in)+1})", f"{res['pred_anem']:.2f}%", f"{res['pred_anem'] - anem_in:+.2f}%")
 
-            st.markdown("**Rekomendasi Intervensi (Rule-Based: Asma >= 10%, Pneumonia >= 5%, Anemia >= 27%)**")
+            st.markdown(
+                f"**Rekomendasi Intervensi (Ambang Q3 Aktual: Asma >= {q3['Asthma_Prevalence_pct']:.2f}%, "
+                f"Pneumonia >= {q3['Pneumonia_Prevalence_pct']:.2f}%, Anemia >= {q3['Anemia_Prevalence_pct']:.2f}%)**"
+            )
             for title_rec, desc_rec in res["recommendations"]:
-                if "Prioritas" in title_rec:
-                    st.warning(f"**{title_rec}:** {desc_rec}")
-                else:
+                if "Pemeliharaan" in title_rec:
                     st.success(f"**{title_rec}:** {desc_rec}")
+                else:
+                    st.warning(f"**{title_rec}:** {desc_rec}")
 
 
 if __name__ == "__main__":
